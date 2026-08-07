@@ -1,0 +1,41 @@
+{
+ "classes": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "train_per_class": 3,
+ "test_per_class": 2,
+ "pooled_dim": 16,
+ "hidden_dim": 8,
+ "epochs": 30,
+ "learning_rate": 0.5,
+ "weight_seed": 20260807,
+ "n_train": 12,
+ "n_test": 8,
+ "y_train_labels": [
+  0,
+  0,
+  0,
+  1,
+  1,
+  1,
+  2,
+  2,
+  2,
+  3,
+  3,
+  3
+ ],
+ "y_test_labels": [
+  0,
+  0,
+  1,
+  1,
+  2,
+  2,
+  3,
+  3
+ ]
+}

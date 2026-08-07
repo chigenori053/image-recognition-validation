@@ -1,0 +1,9 @@
+target/
+artifacts/*
+!artifacts/.gitkeep
+!artifacts/baseline-0.5.4.4/
+data/*.rstensor
+.claude/
+__pycache__/
+*.pyc
+artifacts/baseline-0.5.4.4/**/*.full.json

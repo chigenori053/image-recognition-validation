@@ -1,0 +1,129 @@
+package image_recognition_validation
+
+// Mode N entry point (docs/design.md v0.2). Replaces src/main.rsn (mode A')
+// and src/model_kernel.rsn (mode A) from the v0.1 literal-embedding design;
+// those sources are archived in artifacts/baseline-0.5.4.4/source/.
+//
+// N1: autograd training loop (docs/design.md D3) reading .rstensor inputs
+// (docs/design.md D4, scripts/export_tensors.py) instead of literal-embedded
+// data/weights.
+module TrainMLP {
+
+  // Untrained forward pass on the held-out test set. Answers "how much of
+  // the model's eventual accuracy comes from training, not lucky init?"
+  calculation BaselineAccuracy {
+    let x_test = tensor.load("data/x_test.rstensor")
+    let y_test = tensor.load("data/y_test.rstensor")
+    let w1 = tensor.load("data/w1_init.rstensor")
+    let w2 = tensor.load("data/w2_init.rstensor")
+    let b2 = tensor.load("data/b2_init.rstensor")
+
+    let h_pre = tensor.matmul(x_test, w1)
+    let h = tensor.relu(h_pre)
+    let logits = tensor.add(tensor.matmul(h, w2), b2)
+    let probs = tensor.softmax(logits, -1)
+
+    let pred = tensor.argmax(probs, 1)
+    let truth = tensor.argmax(y_test, 1)
+    let hit = tensor.cast(tensor.equal(pred, truth), "f64")
+    result = tensor.scalar(tensor.mean(hit))
+  }
+
+  // Compares one epoch of tensor.grad against the v0.1 hand-derived
+  // backprop formula (scripts/reference_numpy.py's documented chain rule),
+  // starting from identical initial weights. Result is
+  // [max|dW1 diff|, max|dW2 diff|, max|db2 diff|] between the two gradient
+  // sources -- the empirical basis for docs/design.md section 2 C4
+  // (autograd and manual backprop are not bit-identical here; observed max
+  // diff is ~5.5e-17, i.e. one ULP, not an implementation bug).
+  calculation GradientParityCheck {
+    let x = tensor.load("data/x_train.rstensor")
+    let y = tensor.load("data/y_train.rstensor")
+    let w1_init = tensor.load("data/w1_init.rstensor")
+    let w2_init = tensor.load("data/w2_init.rstensor")
+    let b2_init = tensor.load("data/b2_init.rstensor")
+    let n = 200.0
+
+    // autograd
+    let w1p = tensor.parameter(w1_init)
+    let w2p = tensor.parameter(w2_init)
+    let b2p = tensor.parameter(b2_init)
+    let h_pre_a = tensor.matmul(x, w1p)
+    let h_a = tensor.relu(h_pre_a)
+    let logits_a = tensor.add(tensor.matmul(h_a, w2p), b2p)
+    let probs_a = tensor.softmax(logits_a, -1)
+    let loss_a = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(probs_a)), 1)))
+    let g = tensor.grad(loss_a, [w1p, w2p, b2p])
+
+    // manual backprop (scripts/reference_numpy.py's exact chain rule)
+    let h_pre_m = tensor.matmul(x, w1_init)
+    let h_m = tensor.relu(h_pre_m)
+    let logits_m = tensor.add(tensor.matmul(h_m, w2_init), b2_init)
+    let probs_m = tensor.softmax(logits_m, -1)
+    let d_logits = tensor.divide(tensor.subtract(probs_m, y), n)
+    let g2_m = tensor.matmul(tensor.transpose(h_m), d_logits)
+    let gb2_m = tensor.sum(d_logits, 0)
+    let d_h = tensor.matmul(d_logits, tensor.transpose(w2_init))
+    let zero = tensor.create([[0.0]], "f64")
+    let mask = tensor.cast(tensor.greater(h_pre_m, zero), "f64")
+    let d_pre = tensor.multiply(d_h, mask)
+    let g1_m = tensor.matmul(tensor.transpose(x), d_pre)
+
+    let diff_w1 = tensor.max(tensor.abs(tensor.subtract(g[0], g1_m)))
+    let diff_w2 = tensor.max(tensor.abs(tensor.subtract(g[1], g2_m)))
+    let diff_b2 = tensor.max(tensor.abs(tensor.subtract(g[2], gb2_m)))
+    result = tensor.stack([diff_w1, diff_w2, diff_b2], 0)
+  }
+
+  // The main training run: 35 epochs of full-batch softmax/cross-entropy
+  // SGD via tensor.grad (docs/design.md section 4.2), matching
+  // scripts/common.py EPOCHS/LEARNING_RATE and scripts/reference_numpy.py's
+  // model exactly so the two can be compared (docs/design.md N1 gate).
+  // Saves the trained weights as the canonical checkpoint (docs/design.md
+  // D6) and returns [train_loss, train_accuracy, test_loss, test_accuracy].
+  calculation Train {
+    let x_train = tensor.load("data/x_train.rstensor")
+    let y_train = tensor.load("data/y_train.rstensor")
+    let x_test = tensor.load("data/x_test.rstensor")
+    let y_test = tensor.load("data/y_test.rstensor")
+
+    let w1 = tensor.parameter(tensor.load("data/w1_init.rstensor"))
+    let w2 = tensor.parameter(tensor.load("data/w2_init.rstensor"))
+    let b2 = tensor.parameter(tensor.load("data/b2_init.rstensor"))
+
+    let epoch = 0
+    while epoch < 35 {
+      let h_pre = tensor.matmul(x_train, w1)
+      let h = tensor.relu(h_pre)
+      let logits = tensor.add(tensor.matmul(h, w2), b2)
+      let probs = tensor.softmax(logits, -1)
+      let loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y_train, tensor.log(probs)), 1)))
+
+      let g = tensor.grad(loss, [w1, w2, b2])
+      w1 = tensor.parameter(tensor.detach(tensor.subtract(w1, tensor.multiply(g[0], 0.5))))
+      w2 = tensor.parameter(tensor.detach(tensor.subtract(w2, tensor.multiply(g[1], 0.5))))
+      b2 = tensor.parameter(tensor.detach(tensor.subtract(b2, tensor.multiply(g[2], 0.5))))
+      epoch = epoch + 1
+    }
+
+    let save_w1 = tensor.save(w1, "artifacts/run-n/w1_final.rstensor", true)
+    let save_w2 = tensor.save(w2, "artifacts/run-n/w2_final.rstensor", true)
+    let save_b2 = tensor.save(b2, "artifacts/run-n/b2_final.rstensor", true)
+
+    let train_h = tensor.relu(tensor.matmul(x_train, w1))
+    let train_probs = tensor.softmax(tensor.add(tensor.matmul(train_h, w2), b2), -1)
+    let train_loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y_train, tensor.log(train_probs)), 1)))
+    let train_pred = tensor.argmax(train_probs, 1)
+    let train_truth = tensor.argmax(y_train, 1)
+    let train_accuracy = tensor.mean(tensor.cast(tensor.equal(train_pred, train_truth), "f64"))
+
+    let test_h = tensor.relu(tensor.matmul(x_test, w1))
+    let test_probs = tensor.softmax(tensor.add(tensor.matmul(test_h, w2), b2), -1)
+    let test_loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y_test, tensor.log(test_probs)), 1)))
+    let test_pred = tensor.argmax(test_probs, 1)
+    let test_truth = tensor.argmax(y_test, 1)
+    let test_accuracy = tensor.mean(tensor.cast(tensor.equal(test_pred, test_truth), "f64"))
+
+    result = tensor.stack([train_loss, train_accuracy, test_loss, test_accuracy], 0)
+  }
+}

@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""
+Run every N0-N1 acceptance gate from docs/design.md section 6 and print a
+pass/fail summary. Exits non-zero if any gate fails.
+
+Gates:
+  P0  dataset.json is byte-identical across two generations (determinism)
+  P0  NumPy reference test accuracy >= 0.90
+  N0  every exported .rstensor passes `reason tensor verify`
+  N1  train.rsn: reason run ok=true, zero diagnostics
+  N1  GradientParityCheck: autograd vs. hand-derived backprop gradient,
+      max abs diff < 1e-15 (docs/design.md section 2 C4 / section 6)
+  N1  Train vs NumPy reference: train_loss/test_loss relative error < 1e-9
+  N1  Train vs NumPy reference: train_accuracy/test_accuracy match exactly
+  N1  Train test accuracy matches the frozen 0.5.4.4 baseline
+      (artifacts/baseline-0.5.4.4/run-aprime/runtime_result.json)
+"""
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import ROOT  # noqa: E402
+
+DATASET_PATH = ROOT / "data" / "dataset.json"
+TENSORS_MANIFEST_PATH = ROOT / "data" / "tensors_manifest.json"
+REFERENCE_REPORT_PATH = ROOT / "artifacts" / "reference_report.json"
+RUN_N_PATH = ROOT / "artifacts" / "run-n" / "runtime_result.json"
+BASELINE_APRIME_PATH = ROOT / "artifacts" / "baseline-0.5.4.4" / "run-aprime" / "runtime_result.json"
+
+REL_TOL = 1e-9
+GRADIENT_PARITY_TOL = 1e-15
+BASELINE_IMPROVEMENT_MIN = 0.5  # trained accuracy must exceed baseline by at least this much
+REFERENCE_TEST_ACC_MIN = 0.90
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, passed: bool, detail: str) -> None:
+    results.append((name, passed, detail))
+
+
+def rel_error(a: float, b: float) -> float:
+    denom = max(abs(a), abs(b), 1e-300)
+    return abs(a - b) / denom
+
+
+def gate_dataset_determinism() -> None:
+    before = hashlib.sha256(DATASET_PATH.read_bytes()).hexdigest()
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "build_dataset.py")], check=True, cwd=ROOT, capture_output=True)
+    after = hashlib.sha256(DATASET_PATH.read_bytes()).hexdigest()
+    check("P0 dataset determinism", before == after, f"sha256 before={before[:12]} after={after[:12]}")
+
+
+def gate_reference_accuracy() -> dict:
+    report = json.loads(REFERENCE_REPORT_PATH.read_text())
+    acc = report["test_accuracy_final"]
+    check(
+        "P0 NumPy reference test accuracy >= 0.90",
+        acc >= REFERENCE_TEST_ACC_MIN,
+        f"test_accuracy={acc:.4f}",
+    )
+    return report
+
+
+def gate_tensor_exports() -> None:
+    if not TENSORS_MANIFEST_PATH.exists():
+        check("N0 .rstensor exports verified", False, "data/tensors_manifest.json missing; run scripts/export_tensors.py")
+        return
+    manifest = json.loads(TENSORS_MANIFEST_PATH.read_text())
+    failures = []
+    for name, entry in manifest.items():
+        proc = subprocess.run(
+            ["reason", "tensor", "verify", str(ROOT / entry["path"]), "--json"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        ok = proc.returncode == 0 and json.loads(proc.stdout or "{}").get("ok") is True
+        if not ok:
+            failures.append(name)
+    check("N0 .rstensor exports verified", not failures, f"{len(manifest)} tensors, failed={failures or 'none'}")
+
+
+def gate_train_run(reference: dict) -> None:
+    data = json.loads(RUN_N_PATH.read_text())
+    ok = data.get("ok") is True
+    codes = [d.get("code") for d in data.get("diagnostics", [])]
+    calcs = data.get("runtime_result", {}).get("calculations", {}) or {}
+
+    check("N1 train.rsn: reason run ok=true", ok, f"ok={ok} diagnostics={codes}")
+    check("N1 train.rsn: zero diagnostics", len(codes) == 0, f"diagnostics={codes}")
+
+    parity = calcs.get("GradientParityCheck")
+    if parity is not None:
+        max_diff = max(parity)
+        check(
+            f"N1 GradientParityCheck: autograd vs manual backprop < {GRADIENT_PARITY_TOL:.0e}",
+            max_diff < GRADIENT_PARITY_TOL,
+            f"[dW1, dW2, db2] max abs diff={parity} -> {max_diff:.3e}",
+        )
+    else:
+        check("N1 GradientParityCheck: autograd vs manual backprop", False, f"missing calculation: {calcs}")
+
+    train_metrics = calcs.get("Train")
+    if train_metrics is not None and len(train_metrics) == 4:
+        train_loss, train_accuracy, test_loss, test_accuracy = train_metrics
+        train_loss_err = rel_error(train_loss, reference["train_loss_final"])
+        test_loss_err = rel_error(test_loss, reference["test_loss_final"])
+        check(
+            f"N1 Train vs NumPy: train_loss relative error < {REL_TOL:.0e}",
+            train_loss_err < REL_TOL,
+            f"rsn={train_loss!r} numpy={reference['train_loss_final']!r} rel_err={train_loss_err:.2e}",
+        )
+        check(
+            f"N1 Train vs NumPy: test_loss relative error < {REL_TOL:.0e}",
+            test_loss_err < REL_TOL,
+            f"rsn={test_loss!r} numpy={reference['test_loss_final']!r} rel_err={test_loss_err:.2e}",
+        )
+        check(
+            "N1 Train vs NumPy: train_accuracy matches",
+            train_accuracy == reference["train_accuracy_final"],
+            f"rsn={train_accuracy} numpy={reference['train_accuracy_final']}",
+        )
+        check(
+            "N1 Train vs NumPy: test_accuracy matches",
+            test_accuracy == reference["test_accuracy_final"],
+            f"rsn={test_accuracy} numpy={reference['test_accuracy_final']}",
+        )
+
+        if BASELINE_APRIME_PATH.exists():
+            baseline = json.loads(BASELINE_APRIME_PATH.read_text())
+            baseline_acc = baseline.get("runtime_result", {}).get("calculations", {}).get("TrainAndEvaluate")
+            check(
+                "N1 Train test_accuracy matches frozen 0.5.4.4 baseline",
+                baseline_acc is not None and test_accuracy == baseline_acc,
+                f"rsn(N1)={test_accuracy} baseline(0.5.4.4)={baseline_acc}",
+            )
+        else:
+            check("N1 Train test_accuracy matches frozen 0.5.4.4 baseline", False, f"missing {BASELINE_APRIME_PATH}")
+
+        baseline_test_accuracy = calcs.get("BaselineAccuracy")
+        if baseline_test_accuracy is not None:
+            improved = (test_accuracy - baseline_test_accuracy) >= BASELINE_IMPROVEMENT_MIN
+            check(
+                "N1 trained accuracy improves over untrained baseline",
+                improved,
+                f"baseline={baseline_test_accuracy:.4f} trained={test_accuracy:.4f} delta={test_accuracy - baseline_test_accuracy:.4f}",
+            )
+        else:
+            check("N1 trained accuracy improves over untrained baseline", False, f"missing calculations: {calcs}")
+    else:
+        check("N1 Train vs NumPy: calculations present", False, f"missing/malformed Train calculation: {calcs}")
+
+
+def main() -> None:
+    gate_dataset_determinism()
+    reference = gate_reference_accuracy()
+    gate_tensor_exports()
+    gate_train_run(reference)
+
+    width = max(len(name) for name, _, _ in results)
+    all_passed = True
+    for name, passed, detail in results:
+        mark = "PASS" if passed else "FAIL"
+        all_passed = all_passed and passed
+        print(f"[{mark}] {name:<{width}}  {detail}")
+
+    print()
+    print("ALL GATES PASSED" if all_passed else "GATE FAILURES PRESENT")
+    sys.exit(0 if all_passed else 1)
+
+
+if __name__ == "__main__":
+    main()

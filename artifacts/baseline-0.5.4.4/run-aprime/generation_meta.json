@@ -1,0 +1,10 @@
+{
+ "epochs": 35,
+ "learning_rate": 0.5,
+ "input_dim": 64,
+ "hidden_dim": 32,
+ "num_classes": 10,
+ "n_train": 200,
+ "n_test": 60,
+ "estimated_live_tensors": 830
+}

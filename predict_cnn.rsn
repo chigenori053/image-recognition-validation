@@ -1,0 +1,24 @@
+package image_recognition_validation
+
+// Single-image inference (demo/verification entry point, not part of
+// N0-N5's training/validation gates). Loads a fixed input tensor
+// (data/predict_input.rstensor, written by `scripts/cli.py predict`) and
+// the canonical trained CNN checkpoint
+// (artifacts/run-n/{conv_w,conv_b,linear_w,linear_b}_final.rstensor,
+// produced by train_cnn.rsn's Train calculation) and outputs the 10-class
+// softmax probability vector.
+module PredictCNN {
+  calculation Predict {
+    let x = tensor.reshape(tensor.load("data/predict_input.rstensor"), [-1, 1, 8, 8])
+    let conv_w = tensor.load("artifacts/run-n/conv_w_final.rstensor")
+    let conv_b = tensor.load("artifacts/run-n/conv_b_final.rstensor")
+    let linear_w = tensor.load("artifacts/run-n/linear_w_final.rstensor")
+    let linear_b = tensor.load("artifacts/run-n/linear_b_final.rstensor")
+
+    let conv_out = tensor.conv2d(x, conv_w, conv_b, [1, 1], [1, 1], [1, 1], 1)
+    let pooled = tensor.max_pool2d(tensor.relu(conv_out), [2, 2], [2, 2], [0, 0])
+    let logits = tensor.add(tensor.matmul(tensor.reshape(pooled, [-1, 128]), linear_w), linear_b)
+    let probs = tensor.softmax(logits, -1)
+    result = tensor.reshape(probs, [10])
+  }
+}

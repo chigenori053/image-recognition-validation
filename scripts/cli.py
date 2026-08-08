@@ -8,7 +8,7 @@ limits (docs/design.md C1-C6).
 stdlib argparse only -- no click/typer, keeping this project's dependency
 footprint (numpy, Pillow) unchanged.
 
-Subcommands: dataset, export, generate, run, sweep, report.
+Subcommands: dataset, export, generate, run, sweep, report, predict.
 
 Generated .rsn files MUST live flat at the repo root: tensor.load/save
 resolve paths relative to the .rsn file's own directory, ".." is rejected
@@ -27,10 +27,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_dataset import build_dataset  # noqa: E402
+from build_dataset import build_dataset, GRID  # noqa: E402
 from common import load_cnn_init_weights, load_init_weights  # noqa: E402
-from export_tensors import CNN_TENSORS, TENSORS, export_tensors  # noqa: E402
+from export_tensors import CNN_TENSORS, TENSORS, export_tensors, reason_tensor_import  # noqa: E402
 from literature_reference import render_rows as render_literature_rows  # noqa: E402
 from rsn_templates import LoopLimitError, check_loop_limits, cnn_template, mlp_template  # noqa: E402
 
@@ -164,6 +167,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     record = classify_run(args.rsn, timeout=args.timeout)
     print(json.dumps(record, indent=1, default=str))
     return 0 if record["outcome"] == "ok" else 1
+
+
+def cmd_predict(args: argparse.Namespace) -> int:
+    """Runs a single arbitrary image through the trained checkpoint
+    (predict.rsn for MLP, predict_cnn.rsn for CNN -- both load the
+    canonical artifacts/run-n/*_final.rstensor checkpoint, i.e. whatever
+    `reason run train.rsn`/`train_cnn.rsn` last saved there). Converts the
+    input image to grayscale, resizes to GRIDxGRID (8x8, matching every
+    other tensor in this project -- data/glyphs.json's templates are fixed
+    at this resolution), and normalizes to [0,1] the same way
+    build_dataset.py's synthetic images are: 1.0 = stroke (white),
+    0.0 = background (black). A photo of dark ink on paper is the inverse
+    of that convention and will predict poorly unless inverted first
+    (--invert).
+    """
+    img = Image.open(args.image).convert("L").resize((GRID, GRID), Image.Resampling.LANCZOS)
+    arr = np.asarray(img, dtype=np.float64) / 255.0
+    if args.invert:
+        arr = 1.0 - arr
+    flat = arr.flatten().tolist()
+
+    input_path = ROOT / "data" / "predict_input.rstensor"
+    reason_tensor_import([flat], input_path, input_path.parent)
+
+    rsn_path = ROOT / ("predict_cnn.rsn" if args.arch == "cnn" else "predict.rsn")
+    record = classify_run(rsn_path, timeout=args.timeout)
+    if record["outcome"] != "ok":
+        print(f"Prediction failed ({record['outcome']}):")
+        print(json.dumps(record, indent=1, default=str))
+        return 1
+
+    probs = record["result"]["runtime_result"]["calculations"]["Predict"]
+    predicted = max(range(10), key=lambda i: probs[i])
+    print(f"predicted digit: {predicted}  (confidence {probs[predicted]:.4f})")
+    print("probabilities: " + ", ".join(f"{i}={p:.4f}" for i, p in enumerate(probs)))
+    return 0
 
 
 def _config_hash(config: dict) -> str:
@@ -386,6 +425,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--in", dest="in_path", type=Path, required=True)
     p_report.add_argument("--include-literature", action="store_true")
     p_report.set_defaults(func=cmd_report)
+
+    p_predict = sub.add_parser("predict", help="classify a single image with the trained checkpoint")
+    p_predict.add_argument("--image", type=Path, required=True)
+    p_predict.add_argument("--arch", choices=["mlp", "cnn"], default="mlp")
+    p_predict.add_argument("--invert", action="store_true", help="use for dark-ink-on-light-paper photos (this project's convention is white stroke on black)")
+    p_predict.add_argument("--timeout", type=float, default=None)
+    p_predict.set_defaults(func=cmd_predict)
 
     return parser
 

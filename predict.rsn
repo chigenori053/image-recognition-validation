@@ -1,0 +1,21 @@
+package image_recognition_validation
+
+// Single-image inference (demo/verification entry point, not part of
+// N0-N5's training/validation gates). Loads a fixed input tensor
+// (data/predict_input.rstensor, written by `scripts/cli.py predict`) and
+// the canonical trained MLP checkpoint
+// (artifacts/run-n/{w1,w2,b2}_final.rstensor, produced by train.rsn's
+// Train calculation) and outputs the 10-class softmax probability vector.
+module PredictMLP {
+  calculation Predict {
+    let x = tensor.load("data/predict_input.rstensor")
+    let w1 = tensor.load("artifacts/run-n/w1_final.rstensor")
+    let w2 = tensor.load("artifacts/run-n/w2_final.rstensor")
+    let b2 = tensor.load("artifacts/run-n/b2_final.rstensor")
+
+    let h = tensor.relu(tensor.matmul(x, w1))
+    let logits = tensor.add(tensor.matmul(h, w2), b2)
+    let probs = tensor.softmax(logits, -1)
+    result = tensor.reshape(probs, [10])
+  }
+}

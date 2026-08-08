@@ -59,6 +59,24 @@ python3 scripts/cli.py report --in artifacts/experiments/my_sweep.jsonl --includ
 `sweep` は言語仕様上の上限（`RT-LOOP-001`、下記参照）に抵触する設定を実行前に reject し、
 `TSF-*`/`AD-*` などの実行時診断は「見つかった言語の限界」として記録する（ハーネスのクラッシュではない）。
 
+### 1枚の画像を推論する
+
+学習済みチェックポイント（`artifacts/run-n/*_final.rstensor`、上記の学習ステップで生成済みのもの）を使って、
+任意の1枚の画像を分類する。`predict.rsn`（MLP）/ `predict_cnn.rsn`（CNN）が推論本体、
+`scripts/cli.py predict` が画像を 8×8 グレースケールに変換して `.rstensor` 化する部分を担う。
+
+```bash
+python3 scripts/cli.py predict --image data/png/test_7_004.png --arch mlp
+# predicted digit: 7  (confidence 0.9571)
+# probabilities: 0=0.0059, 1=0.0037, ..., 7=0.9571, ...
+
+python3 scripts/cli.py predict --image data/png/test_7_004.png --arch cnn
+```
+
+画像は白いストローク・黒背景（このプロジェクトの自己生成データと同じ規約）を想定。
+黒インク・白紙の写真を使う場合は `--invert` を付ける。
+
+
 ## 結果（直近実行）
 
 | 指標 | `Train`（N1・全バッチ） | `TrainMinibatch`（N2・ミニバッチ） |

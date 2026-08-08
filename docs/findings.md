@@ -155,12 +155,27 @@ F5 について: 当初は「複数の `calculation` に分ける」方針を de
   手書きの `train.rsn`（約 130 行、`while` ループそのまま）に置き換わった
 - **ファイル経由の calculation 間受け渡し**: 同一 `reason run` 内で、ある `calculation` が
   `tensor.save` したファイルを後続の `calculation` が `tensor.load` で読めることを実測で確認
-  （書き込みは同期的・即時）。ただし `train.rsn` では結局 `tensor.stack` で 1 calculation に
-  まとめる方式を採ったため、この経路自体は未使用のまま検証だけ済ませた形になっている
+  （書き込みは同期的・即時）。N1 時点の `train.rsn` は `tensor.stack` で 1 calculation にまとめる
+  方式を採ったため未使用だったが、N2 の `CheckpointReplay`（`TrainMinibatch` が保存した
+  `.rstensor` を独立した `calculation` から読み直す）で実際に使用し、想定通り動作した
+
+### N2 追記（2026-08-08・ミニバッチ SGD）
+
+- **ネストした `while` と計算オフセットの `narrow`**: `while epoch < E { let perm = ...; while b < B { let start = b * batch_size; tensor.narrow(perm, 0, start, batch_size) ... } }`
+  という二重ループ構造が問題なく動作した。整数の四則演算（`b * batch_size`）を関数引数に直接使える
+- **`random_permutation` の `stream` 引数でエポックごとに異なるシャッフル**: `tensor.random_permutation(200, seed, epoch)`
+  のように `stream` にループ変数を渡すことで、「シードは固定（再現性）だがエポックごとに異なる
+  シャッフル順（学習の質）」を両立できる。ステートレス乱数関数の `(function, shape, dtype, seed, stream)`
+  というキー設計が、この用途にちょうど合っている
+- **チェックポイントの往復忠実性**: `TrainMinibatch` の学習済み重みをメモリ上で使い回さず、
+  別の `calculation`（`CheckpointReplay`）が `.rstensor` 経由でのみ読み直して推論しても、
+  test accuracy が完全一致した。`tensor.save`/`tensor.load` が学習・推論を分離する実運用パターン
+  （学習ジョブと推論サーバーを分ける、等）に使えることの直接的な証拠になった
 
 ### 結論の更新
 
-- **G1（学習が成立するか）**: 引き続き成立する。autograd 版でも test accuracy 1.0 を達成
+- **G1（学習が成立するか）**: 引き続き成立する。autograd 版でも test accuracy 1.0 を達成。
+  全バッチ・ミニバッチどちらの SGD でも学習が成立し、後者はチェックポイント経由の再現性も確認できた
 - **G4（NumPy との数値一致）**: 0.5.4.4 の bit 一致（相対誤差 0）から、0.5.4.5 の autograd 版では
   相対誤差 1e-16 オーダーへ後退した。ただし要求ゲート（1e-9）には遥かに余裕があり、
   「autograd を使うと数値的完全性を失う」という主張は本プロジェクトの規模では支持されない

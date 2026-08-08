@@ -14,6 +14,13 @@ Gates:
   N1  Train vs NumPy reference: train_accuracy/test_accuracy match exactly
   N1  Train test accuracy matches the frozen 0.5.4.4 baseline
       (artifacts/baseline-0.5.4.4/run-aprime/runtime_result.json)
+  N2  TrainMinibatch (random_permutation-shuffled minibatch SGD) test
+      accuracy >= 0.85
+  N2  CheckpointReplay (loads TrainMinibatch's saved .rstensor checkpoint
+      fresh, no shared in-memory state) matches TrainMinibatch's own
+      test_accuracy exactly -- the save/load round trip is faithful
+  N2  train.rsn: two live `reason run` invocations produce bit-identical
+      `calculations` (minibatch shuffling included)
 """
 import hashlib
 import json
@@ -34,6 +41,7 @@ REL_TOL = 1e-9
 GRADIENT_PARITY_TOL = 1e-15
 BASELINE_IMPROVEMENT_MIN = 0.5  # trained accuracy must exceed baseline by at least this much
 REFERENCE_TEST_ACC_MIN = 0.90
+MINIBATCH_TEST_ACC_MIN = 0.85
 
 results: list[tuple[str, bool, str]] = []
 
@@ -82,7 +90,7 @@ def gate_tensor_exports() -> None:
     check("N0 .rstensor exports verified", not failures, f"{len(manifest)} tensors, failed={failures or 'none'}")
 
 
-def gate_train_run(reference: dict) -> None:
+def gate_train_run(reference: dict) -> dict:
     data = json.loads(RUN_N_PATH.read_text())
     ok = data.get("ok") is True
     codes = [d.get("code") for d in data.get("diagnostics", [])]
@@ -152,12 +160,57 @@ def gate_train_run(reference: dict) -> None:
     else:
         check("N1 Train vs NumPy: calculations present", False, f"missing/malformed Train calculation: {calcs}")
 
+    return calcs
+
+
+def gate_minibatch(calcs: dict) -> None:
+    minibatch_metrics = calcs.get("TrainMinibatch")
+    replay = calcs.get("CheckpointReplay")
+
+    if minibatch_metrics is not None and len(minibatch_metrics) == 4:
+        test_accuracy = minibatch_metrics[3]
+        check(
+            f"N2 TrainMinibatch: test accuracy >= {MINIBATCH_TEST_ACC_MIN}",
+            test_accuracy >= MINIBATCH_TEST_ACC_MIN,
+            f"test_accuracy={test_accuracy:.4f}",
+        )
+        if replay is not None:
+            check(
+                "N2 CheckpointReplay matches TrainMinibatch test_accuracy (save/load round trip)",
+                replay == test_accuracy,
+                f"CheckpointReplay={replay} TrainMinibatch.test_accuracy={test_accuracy}",
+            )
+        else:
+            check("N2 CheckpointReplay matches TrainMinibatch test_accuracy (save/load round trip)", False, f"missing calculation: {calcs}")
+    else:
+        check(f"N2 TrainMinibatch: test accuracy >= {MINIBATCH_TEST_ACC_MIN}", False, f"missing/malformed TrainMinibatch calculation: {calcs}")
+
+
+def gate_determinism(saved_calcs: dict) -> None:
+    proc = subprocess.run(
+        ["reason", "run", "train.rsn", "--json", "--allow-read", "--allow-write"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        check("N2 train.rsn determinism: two live runs bit-identical", False, f"second run failed: {proc.stderr[:300]}")
+        return
+    rerun = json.loads(proc.stdout)
+    rerun_calcs = rerun.get("runtime_result", {}).get("calculations", {}) or {}
+    matches = rerun_calcs == saved_calcs
+    check(
+        "N2 train.rsn determinism: two live runs bit-identical",
+        matches,
+        "calculations dict identical" if matches else f"mismatch: saved={saved_calcs} rerun={rerun_calcs}",
+    )
+
 
 def main() -> None:
     gate_dataset_determinism()
     reference = gate_reference_accuracy()
     gate_tensor_exports()
-    gate_train_run(reference)
+    calcs = gate_train_run(reference)
+    gate_minibatch(calcs)
+    gate_determinism(calcs)
 
     width = max(len(name) for name, _, _ in results)
     all_passed = True

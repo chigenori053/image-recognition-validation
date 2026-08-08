@@ -222,12 +222,33 @@ python3 scripts/validate.py            # 5. 全ゲート判定
 
 | Phase | 内容 | 受け入れ基準 |
 |---|---|---|
-| **N0** 基盤移行 | 移行前ベースライン凍結、`.rstensor` 化、`train.rsn` へのエントリ移動（D2） | 旧 `run-a` / `run-aprime` が `artifacts/baseline-0.5.4.4/` に保存済み。全 `.rstensor` が `reason tensor verify` を通る。`.rstensor` → `to_array` が `dataset.json` と値一致 |
-| **N1** autograd 移行 | MLP を autograd + `while` + `tensor.load` で書き直す | `reason run` が `ok:true` かつ診断ゼロ。**NumPy 参照との train/test loss 相対誤差 < 1e-9**（bit 一致ではない — C4）。test accuracy が凍結ベースラインと一致 |
-| **N2** ミニバッチ + 保存 | `random_permutation` によるミニバッチ SGD、`tensor.save` チェックポイント | 同一 seed で 2 回実行し `runtime_result` の `calculations` が bit 一致。保存した `.rstensor` を読み直した推論が学習時の accuracy を再現 |
+| **N0** 基盤移行 ✅ | 移行前ベースライン凍結、`.rstensor` 化、`train.rsn` へのエントリ移動（D2） | 旧 `run-a` / `run-aprime` が `artifacts/baseline-0.5.4.4/` に保存済み。全 `.rstensor` が `reason tensor verify` を通る。`.rstensor` → `to_array` が `dataset.json` と値一致 |
+| **N1** autograd 移行 ✅ | MLP を autograd + `while` + `tensor.load` で書き直す | `reason run` が `ok:true` かつ診断ゼロ。**NumPy 参照との train/test loss 相対誤差 < 1e-9**（bit 一致ではない — C4）。test accuracy が凍結ベースラインと一致 |
+| **N2** ミニバッチ + 保存 ✅ | `random_permutation` によるミニバッチ SGD、`tensor.save` チェックポイント | 同一 seed で 2 回実行し `runtime_result` の `calculations` が bit 一致。保存した `.rstensor` を読み直した推論が学習時の accuracy を再現 |
 | **N4** ドキュメント | `findings.md` 追記、`README.md` 刷新 | F1–F5 の各項に解消状況が追記されている（削除しない）。C1–C5 が新規制約として記録されている。README の「相対誤差 0（bit 一致）」表記が C4 に沿って修正されている |
 
 N3（CNN）は D5 によりスコープ外。
+
+### N2 実施結果（2026-08-08）
+
+`train.rsn` に `Train`（N1・全バッチ）とは独立した `TrainMinibatch` を追加した。
+`Train` を変更しなかったのは、N1 の NumPy 参照との相対誤差ゲートが全バッチ学習の軌跡に依存しており、
+ミニバッチ化すると比較対象が失われるため（NumPy 側にステートレス乱数の並び替えを複製するコストに見合わない）。
+
+- **構成**: バッチサイズ 40、5 バッチ/エポック、10 エポック（計 50 回更新）、lr 0.5。
+  `tensor.random_permutation(200, seed, epoch)` で **エポックごとに異なるがシードに対しては決定的な**
+  シャッフルを行う（`stream` 引数にエポック番号を渡す）。`tensor.narrow` でオフセット抽出、`tensor.gather` で
+  ミニバッチ化。ネストした `while`（エポック×バッチ）と計算済みオフセット（`b * batch_size`）による
+  `narrow` の組み合わせは実機で動作確認済み
+- **チェックポイント**: `Train` とは別名（`*_final_minibatch.rstensor`）で保存し、既存の `Train` の
+  チェックポイントと衝突しない
+- **`CheckpointReplay`**: `TrainMinibatch` の calculation スコープを一切共有せず、保存済み `.rstensor`
+  とテストデータだけを読み直して推論する独立した `calculation`。結果は `TrainMinibatch` の
+  `test_accuracy`（配列4番目の要素）と**完全一致**（1.0 == 1.0）— 保存・読み直しの往復が忠実であることの実証
+- **決定性**: `train.rsn` を 2 回実行し、`TrainMinibatch`/`CheckpointReplay` を含む全 `calculations` が
+  bit 一致することを確認（`validate.py` が毎回 1 回の追加ライブ実行で自動検証）
+- **実測**: test accuracy 1.0、10 エポックで 2.8秒（単体ベンチマーク）。`Train`（35 エポック全バッチ）より
+  総サンプル処理数が少なく高速
 
 ### N1 のゲートについて（重要）
 

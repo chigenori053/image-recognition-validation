@@ -225,7 +225,7 @@ python3 scripts/validate.py            # 5. 全ゲート判定
 | **N0** 基盤移行 ✅ | 移行前ベースライン凍結、`.rstensor` 化、`train.rsn` へのエントリ移動（D2） | 旧 `run-a` / `run-aprime` が `artifacts/baseline-0.5.4.4/` に保存済み。全 `.rstensor` が `reason tensor verify` を通る。`.rstensor` → `to_array` が `dataset.json` と値一致 |
 | **N1** autograd 移行 ✅ | MLP を autograd + `while` + `tensor.load` で書き直す | `reason run` が `ok:true` かつ診断ゼロ。**NumPy 参照との train/test loss 相対誤差 < 1e-9**（bit 一致ではない — C4）。test accuracy が凍結ベースラインと一致 |
 | **N2** ミニバッチ + 保存 ✅ | `random_permutation` によるミニバッチ SGD、`tensor.save` チェックポイント | 同一 seed で 2 回実行し `runtime_result` の `calculations` が bit 一致。保存した `.rstensor` を読み直した推論が学習時の accuracy を再現 |
-| **N4** ドキュメント | `findings.md` 追記、`README.md` 刷新 | F1–F5 の各項に解消状況が追記されている（削除しない）。C1–C5 が新規制約として記録されている。README の「相対誤差 0（bit 一致）」表記が C4 に沿って修正されている |
+| **N4** ドキュメント ✅ | `findings.md` 追記、`README.md` 刷新 | F1–F5 の各項に解消状況が追記されている（削除しない）。C1–C5 が新規制約として記録されている。README の「相対誤差 0（bit 一致）」表記が C4 に沿って修正されている |
 
 N3（CNN）は D5 によりスコープ外。
 
@@ -271,7 +271,7 @@ N1 では次の 2 段構えにする:
 | `.rstensor` 化でデータの可読性が落ちる | デバッグしづらい | `dataset.json` を正本として残し、`.rstensor` は派生物（`.gitignore`）として毎回再生成する |
 | `train.rsn` を root に置くと `reason.toml` の entry と実行形式が乖離 | 混乱 | `reason.toml` の `entry` を同時に変更し、README の実行手順を単一の形に統一する |
 | C2（`None` リテラル無し）を将来 CNN で踏む | 実装が止まる | 本版では conv を使わないため影響なし。findings に先に記録しておく |
-| 旧ソース削除で過去の検証が再現できなくなる | 検証プロジェクトとして致命的 | このリポジトリは git 管理下に**ない**。削除前に `artifacts/baseline-0.5.4.4/` への凍結を N0 で完了させることを必須とする |
+| 旧ソース削除で過去の検証が再現できなくなる | 検証プロジェクトとして致命的 | N0 完了時点でこのリポジトリは git 管理下に**なかった**ため、削除前に `artifacts/baseline-0.5.4.4/` への凍結を必須とした。2026-08-07 に GitHub（`chigenori053/image-recognition-validation`、Public）へ push 済みで、このリスクは以後 git 履歴でも二重に保全されている |
 
 ---
 
@@ -280,3 +280,16 @@ N1 では次の 2 段構えにする:
 1. **実行エントリはリポジトリ直下 `train.rsn`**（D2）。resource root をリポジトリ root にする。
 2. **スコープはトラック1（MLP）まで**（D5）。CNN は実装せず、v0.1 §5.3 の但し書き撤回のみ記録する。
 3. **`findings.md` の F1–F5 は残したまま追記**する。制約があった事実と解消された事実の両方を成果物とする。
+
+---
+
+## 9. N4 完了時点のまとめ（2026-08-08）
+
+N0〜N2 の実装過程で N4 の受け入れ基準（`findings.md` 追記・C1–C5 記録・README 表記修正）は
+前倒しで満たされていたため、N4 は独立した作業ではなく状態確認のみで完了した。
+
+- `findings.md`: F1–F5 の元の記述を残したまま、解消状況（0.5.4.5 実測）・C1–C5・N2 の知見を追記済み
+- `README.md`: 「相対誤差 0（bit 一致）」の表記を C4 に沿って修正済み。`Train`（N1）/`TrainMinibatch`（N2）の結果表を掲載
+- `docs/design.md`（本書）: v0.1 からの決定の経緯・C1–C5・リスクを記録
+
+D5 により CNN（N3）は本版のスコープ外のまま。v0.2（N0–N2、ドキュメント N4）はここで完了とする。

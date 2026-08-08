@@ -7,7 +7,14 @@ script produce byte-identical data/dataset.json (verified by dataset.sha256).
 
 Source of truth for the glyph shapes is data/glyphs.json (hand-authored).
 No external dataset or network access is used.
+
+N5 (docs/design.md): build_dataset() is parameterized so scripts/cli.py can
+generate scale-swept datasets into per-scale directories without touching
+the canonical data/. `python3 scripts/build_dataset.py` with no arguments
+reproduces the original fixed-scale, data/-only behavior exactly (same
+TRAIN_PER_CLASS/TEST_PER_CLASS/SEED/NOISE_SIGMA module defaults as before).
 """
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -51,14 +58,14 @@ def one_hot(label: int, num_classes: int = 10) -> list[float]:
 
 
 def generate_split(
-    glyphs: dict[int, np.ndarray], rng: np.random.RandomState, per_class: int
+    glyphs: dict[int, np.ndarray], rng: np.random.RandomState, per_class: int, *, noise_sigma: float
 ) -> tuple[list[list[float]], list[int]]:
     samples: list[list[float]] = []
     labels: list[int] = []
     for digit in CLASSES:
         base = glyphs[digit]
         for _ in range(per_class):
-            noise = rng.normal(0.0, NOISE_SIGMA, size=(GRID, GRID))
+            noise = rng.normal(0.0, noise_sigma, size=(GRID, GRID))
             noisy = np.clip(base + noise, 0.0, 1.0)
             flat = [round(float(v), 4) for v in noisy.flatten().tolist()]
             samples.append(flat)
@@ -76,39 +83,59 @@ def save_png(flat: list[float], path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def main() -> None:
+def build_dataset(
+    *,
+    seed: int = SEED,
+    noise_sigma: float = NOISE_SIGMA,
+    train_per_class: int = TRAIN_PER_CLASS,
+    test_per_class: int = TEST_PER_CLASS,
+    grid: int = GRID,
+    out_dir: Path = ROOT / "data",
+    write_png: bool = True,
+) -> dict:
+    """Generate a dataset dict and write it (plus its .sha256, plus PNGs
+    unless write_png=False) to out_dir. grid must equal GRID (8) -- the
+    glyph templates are fixed 8x8 bitmaps; changing resolution would require
+    re-authoring data/glyphs.json, which is out of scope here (docs/design.md
+    N5 keeps resolution fixed and varies sample count / epochs only, per
+    the user's explicit choice).
+    """
+    if grid != GRID:
+        raise ValueError(f"grid={grid} unsupported: data/glyphs.json templates are fixed at {GRID}x{GRID}")
+
     glyphs = load_glyphs()
-    rng = np.random.RandomState(SEED)
+    rng = np.random.RandomState(seed)
 
-    x_train, y_train = generate_split(glyphs, rng, TRAIN_PER_CLASS)
-    x_test, y_test = generate_split(glyphs, rng, TEST_PER_CLASS)
+    x_train, y_train = generate_split(glyphs, rng, train_per_class, noise_sigma=noise_sigma)
+    x_test, y_test = generate_split(glyphs, rng, test_per_class, noise_sigma=noise_sigma)
 
-    if PNG_DIR.exists():
-        for f in PNG_DIR.glob("*.png"):
-            f.unlink()
-
+    png_dir = out_dir / "png"
     png_provenance = []
-    for split_name, xs, ys in (("train", x_train, y_train), ("test", x_test, y_test)):
-        counters = {d: 0 for d in CLASSES}
-        for flat, label in zip(xs, ys):
-            idx = counters[label]
-            counters[label] += 1
-            fname = f"{split_name}_{label}_{idx:03d}.png"
-            digest = save_png(flat, PNG_DIR / fname)
-            png_provenance.append({"file": f"png/{fname}", "sha256": digest, "label": label, "split": split_name})
+    if write_png:
+        if png_dir.exists():
+            for f in png_dir.glob("*.png"):
+                f.unlink()
+        for split_name, xs, ys in (("train", x_train, y_train), ("test", x_test, y_test)):
+            counters = {d: 0 for d in CLASSES}
+            for flat, label in zip(xs, ys):
+                idx = counters[label]
+                counters[label] += 1
+                fname = f"{split_name}_{label}_{idx:03d}.png"
+                digest = save_png(flat, png_dir / fname)
+                png_provenance.append({"file": f"png/{fname}", "sha256": digest, "label": label, "split": split_name})
 
     dataset = {
         "schema_version": "image-recognition-validation-dataset/0.1",
         "generation": {
-            "seed": SEED,
-            "noise_sigma": NOISE_SIGMA,
-            "train_per_class": TRAIN_PER_CLASS,
-            "test_per_class": TEST_PER_CLASS,
-            "grid_size": GRID,
+            "seed": seed,
+            "noise_sigma": noise_sigma,
+            "train_per_class": train_per_class,
+            "test_per_class": test_per_class,
+            "grid_size": grid,
             "source": "data/glyphs.json (hand-authored templates)",
         },
         "classes": CLASSES,
-        "dim": DIM,
+        "dim": grid * grid,
         "train": {
             "count": len(x_train),
             "X": x_train,
@@ -124,13 +151,37 @@ def main() -> None:
         "png_provenance": png_provenance,
     }
 
-    DATASET_PATH.write_text(json.dumps(dataset, indent=1, sort_keys=True) + "\n")
-    digest = hashlib.sha256(DATASET_PATH.read_bytes()).hexdigest()
-    SHA256_PATH.write_text(f"{digest}  dataset.json\n")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dataset_path = out_dir / "dataset.json"
+    dataset_path.write_text(json.dumps(dataset, indent=1, sort_keys=True) + "\n")
+    digest = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    (out_dir / "dataset.sha256").write_text(f"{digest}  dataset.json\n")
 
-    print(f"train: {len(x_train)} samples, test: {len(x_test)} samples, dim={DIM}")
+    print(f"train: {len(x_train)} samples, test: {len(x_test)} samples, dim={grid * grid}")
     print(f"dataset.json sha256: {digest}")
     print(f"png files: {len(png_provenance)}")
+
+    return dataset
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--noise-sigma", type=float, default=NOISE_SIGMA)
+    parser.add_argument("--train-per-class", type=int, default=TRAIN_PER_CLASS)
+    parser.add_argument("--test-per-class", type=int, default=TEST_PER_CLASS)
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "data")
+    parser.add_argument("--no-png", action="store_true", help="skip PNG export (impractical at large N)")
+    args = parser.parse_args()
+
+    build_dataset(
+        seed=args.seed,
+        noise_sigma=args.noise_sigma,
+        train_per_class=args.train_per_class,
+        test_per_class=args.test_per_class,
+        out_dir=args.out_dir,
+        write_png=not args.no_png,
+    )
 
 
 if __name__ == "__main__":

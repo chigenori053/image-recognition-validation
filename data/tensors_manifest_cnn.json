@@ -1,0 +1,42 @@
+{
+ "conv_b_init": {
+  "byte_size": 243,
+  "checksum": "sha256:f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b",
+  "dtype": "f64",
+  "path": "data/conv_b_init.rstensor",
+  "shape": [
+   8
+  ]
+ },
+ "conv_w_init": {
+  "byte_size": 762,
+  "checksum": "sha256:9faac49bafaf481b7adc87033267f7c6f74357c0861ce9ef70e341e65ef55f14",
+  "dtype": "f64",
+  "path": "data/conv_w_init.rstensor",
+  "shape": [
+   8,
+   1,
+   3,
+   3
+  ]
+ },
+ "linear_b_init": {
+  "byte_size": 260,
+  "checksum": "sha256:5b6fb58e61fa475939767d68a446f97f1bff02c0e5935a3ea8bb51e6515783d8",
+  "dtype": "f64",
+  "path": "data/linear_b_init.rstensor",
+  "shape": [
+   10
+  ]
+ },
+ "linear_w_init": {
+  "byte_size": 10427,
+  "checksum": "sha256:f1896b2bfd4f0d04838be8a6f28111110b6e3c3ab3e4e6dde6bf7960b669d8ab",
+  "dtype": "f64",
+  "path": "data/linear_w_init.rstensor",
+  "shape": [
+   128,
+   10
+  ]
+ }
+}

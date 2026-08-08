@@ -21,8 +21,20 @@ Gates:
       test_accuracy exactly -- the save/load round trip is faithful
   N2  train.rsn: two live `reason run` invocations produce bit-identical
       `calculations` (minibatch shuffling included)
+  N3  train_cnn.rsn: reason run ok=true, zero diagnostics
+  N3  BaselineAccuracy vs NumPy forward-only CNN reference: relative
+      error < 1e-9 (catches forward-pass wiring bugs; see
+      scripts/reference_numpy_cnn.py)
+  N3  FiniteDifferenceGradientCheck: each of conv_w/conv_b/linear_w/
+      linear_b's probed element, numeric vs analytic gradient, relative
+      error < 2e-2 (finite-difference precision, not the 1e-15
+      analytic-vs-analytic precision N1 uses -- see train_cnn.rsn's
+      comment on the conv_b/ReLU-kink finding)
+  N3  Train (CNN): test accuracy >= 0.85, improves over untrained baseline
 """
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -30,18 +42,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import ROOT  # noqa: E402
+from reference_numpy_cnn import main as cnn_reference_main  # noqa: E402
 
 DATASET_PATH = ROOT / "data" / "dataset.json"
 TENSORS_MANIFEST_PATH = ROOT / "data" / "tensors_manifest.json"
 REFERENCE_REPORT_PATH = ROOT / "artifacts" / "reference_report.json"
 RUN_N_PATH = ROOT / "artifacts" / "run-n" / "runtime_result.json"
+RUN_N_CNN_PATH = ROOT / "artifacts" / "run-n-cnn" / "runtime_result.json"
 BASELINE_APRIME_PATH = ROOT / "artifacts" / "baseline-0.5.4.4" / "run-aprime" / "runtime_result.json"
 
 REL_TOL = 1e-9
 GRADIENT_PARITY_TOL = 1e-15
+FINITE_DIFFERENCE_TOL = 2e-2
 BASELINE_IMPROVEMENT_MIN = 0.5  # trained accuracy must exceed baseline by at least this much
 REFERENCE_TEST_ACC_MIN = 0.90
 MINIBATCH_TEST_ACC_MIN = 0.85
+CNN_TEST_ACC_MIN = 0.85
 
 results: list[tuple[str, bool, str]] = []
 
@@ -204,6 +220,70 @@ def gate_determinism(saved_calcs: dict) -> None:
     )
 
 
+def gate_cnn() -> None:
+    if not RUN_N_CNN_PATH.exists():
+        check("N3 train_cnn.rsn: reason run ok=true", False, f"missing {RUN_N_CNN_PATH}; run reason run train_cnn.rsn --json --allow-read --allow-write > {RUN_N_CNN_PATH}")
+        return
+    data = json.loads(RUN_N_CNN_PATH.read_text())
+    ok = data.get("ok") is True
+    codes = [d.get("code") for d in data.get("diagnostics", [])]
+    calcs = data.get("runtime_result", {}).get("calculations", {}) or {}
+
+    check("N3 train_cnn.rsn: reason run ok=true", ok, f"ok={ok} diagnostics={codes}")
+    check("N3 train_cnn.rsn: zero diagnostics", len(codes) == 0, f"diagnostics={codes}")
+
+    baseline_accuracy = calcs.get("BaselineAccuracy")
+    if baseline_accuracy is not None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cnn_reference = cnn_reference_main()
+        ref_accuracy = cnn_reference["baseline_test_accuracy"]
+        err = rel_error(baseline_accuracy, ref_accuracy)
+        check(
+            f"N3 BaselineAccuracy vs NumPy CNN forward reference: relative error < {REL_TOL:.0e}",
+            err < REL_TOL,
+            f"rsn={baseline_accuracy!r} numpy={ref_accuracy!r} rel_err={err:.2e}",
+        )
+    else:
+        check("N3 BaselineAccuracy vs NumPy CNN forward reference", False, f"missing calculation: {calcs}")
+        baseline_accuracy = None
+
+    parity = calcs.get("FiniteDifferenceGradientCheck")
+    if parity is not None and len(parity) == 8:
+        names = ["conv_w", "conv_b", "linear_w", "linear_b"]
+        worst = 0.0
+        detail_parts = []
+        for i, name in enumerate(names):
+            numeric, analytic = parity[2 * i], parity[2 * i + 1]
+            err = rel_error(numeric, analytic)
+            worst = max(worst, err)
+            detail_parts.append(f"{name}={err:.2e}")
+        check(
+            f"N3 FiniteDifferenceGradientCheck: max relative error < {FINITE_DIFFERENCE_TOL:.0e}",
+            worst < FINITE_DIFFERENCE_TOL,
+            ", ".join(detail_parts),
+        )
+    else:
+        check("N3 FiniteDifferenceGradientCheck", False, f"missing/malformed calculation: {calcs}")
+
+    train_metrics = calcs.get("Train")
+    if train_metrics is not None and len(train_metrics) == 4:
+        test_accuracy = train_metrics[3]
+        check(
+            f"N3 Train (CNN): test accuracy >= {CNN_TEST_ACC_MIN}",
+            test_accuracy >= CNN_TEST_ACC_MIN,
+            f"test_accuracy={test_accuracy:.4f}",
+        )
+        if baseline_accuracy is not None:
+            improved = (test_accuracy - baseline_accuracy) >= BASELINE_IMPROVEMENT_MIN
+            check(
+                "N3 Train (CNN): trained accuracy improves over untrained baseline",
+                improved,
+                f"baseline={baseline_accuracy:.4f} trained={test_accuracy:.4f} delta={test_accuracy - baseline_accuracy:.4f}",
+            )
+    else:
+        check(f"N3 Train (CNN): test accuracy >= {CNN_TEST_ACC_MIN}", False, f"missing/malformed Train calculation: {calcs}")
+
+
 def main() -> None:
     gate_dataset_determinism()
     reference = gate_reference_accuracy()
@@ -211,6 +291,7 @@ def main() -> None:
     calcs = gate_train_run(reference)
     gate_minibatch(calcs)
     gate_determinism(calcs)
+    gate_cnn()
 
     width = max(len(name) for name, _, _ in results)
     all_passed = True

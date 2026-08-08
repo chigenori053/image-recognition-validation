@@ -8,13 +8,17 @@ ReasonScript 0.5.4.5 の `tensor.*` 標準関数（自動微分・ファイル I
 0.5.4.4 時点の旧設計は [docs/design_v0_1.md](docs/design_v0_1.md)、
 実装中に見つかった言語の制約・DX の記録は [docs/findings.md](docs/findings.md) を参照。
 
-## 現在のスコープ: N0–N2 完了
+## 現在のスコープ: N0–N5 完了
 
 - **N0**: `.rstensor` へのデータ移行、実行エントリを `train.rsn`（リポジトリ直下）へ移動
 - **N1**: 手書き逆伝播を `tensor.grad`（reverse-mode automatic differentiation）に置き換え
 - **N2**: `random_permutation` によるミニバッチ SGD、`tensor.save` によるチェックポイント保存・読み直し検証
+- **N3**: CNN トラック（`train_cnn.rsn`）— `conv2d`/`max_pool2d` を使う2層目のモデル（D5 撤回）
+- **N5**: 実験 CLI（`scripts/cli.py`）— データ規模・エポック数・アーキテクチャを振るスケールスイープと、
+  文献値との比較レポート
 
-2 層 MLP（64→32→10、200 train / 60 test）。N1 の `Train` は全バッチ SGD・35 エポック、
+2 層 MLP（64→32→10、200 train / 60 test）と、`conv2d`(8ch,3×3,pad=1)→relu→`max_pool2d`(2×2)→linear の
+CNN（`train_cnn.rsn`）の2トラック。N1 の `Train` は全バッチ SGD・35 エポック、
 N2 の `TrainMinibatch` はミニバッチ SGD（バッチ40・5バッチ/エポック・10エポック）で独立に学習する。
 0.5.4.4 時点は手書き逆伝播でモード A（`while` ループ内学習）とモード A'（エポック展開）に
 分かれていたが、0.5.4.4→0.5.4.5 で言語制約の大半が解消され、`train.rsn` 1本に統合された
@@ -35,9 +39,25 @@ python3 scripts/export_tensors.py
 # 4. 学習(autograd + while ループ、.rstensor を読み書き)
 reason run train.rsn --json --allow-read --allow-write > artifacts/run-n/runtime_result.json
 
-# 5. 全ゲート判定(決定性・精度・NumPy との数値一致・autograd/手書き勾配の整合性)
+# 5. CNN の学習(train_cnn.rsn。事前に export_tensors.py --target cnn が必要)
+python3 scripts/export_tensors.py --target cnn
+reason run train_cnn.rsn --json --allow-read --allow-write > artifacts/run-n-cnn/runtime_result.json
+
+# 6. 全ゲート判定(決定性・精度・NumPy との数値一致・autograd/手書き勾配の整合性)
 python3 scripts/validate.py
 ```
+
+### 実験 CLI（スケールスイープ）
+
+```bash
+# データ規模・エポック数・アーキテクチャ(mlp/cnn)を振って学習量を比較する
+python3 scripts/cli.py sweep --arch mlp,cnn --train-per-class 10,20,50 --epochs 5,10,35 --dry-run
+python3 scripts/cli.py sweep --arch mlp,cnn --train-per-class 10,20,50 --epochs 5,10,35 --out artifacts/experiments/my_sweep.jsonl
+python3 scripts/cli.py report --in artifacts/experiments/my_sweep.jsonl --include-literature
+```
+
+`sweep` は言語仕様上の上限（`RT-LOOP-001`、下記参照）に抵触する設定を実行前に reject し、
+`TSF-*`/`AD-*` などの実行時診断は「見つかった言語の限界」として記録する（ハーネスのクラッシュではない）。
 
 ## 結果（直近実行）
 
@@ -52,7 +72,17 @@ python3 scripts/validate.py
 autograd vs 手書き逆伝播の勾配差（1エポック目）: 最大 **1.3e-16**（1 ULP 相当、`GradientParityCheck`）。
 同一シードで `train.rsn` を 2 回実行した場合、全 `calculations`（`TrainMinibatch`/`CheckpointReplay` 含む）が bit 一致。
 
-`python3 scripts/validate.py` の全 15 ゲートが PASS。
+### CNN（N3・`train_cnn.rsn`）
+
+| 指標 | 値 |
+|---|---|
+| 構成 | `[N,1,8,8]` → conv2d(8ch,3×3,pad=1) → relu → max_pool2d(2×2) → `[N,8,4,4]` → linear(128→10) |
+| 学習方法 | `tensor.grad` autograd、20 エポック全バッチ |
+| baseline → trained accuracy | 13.3% → **100%** |
+| forward pass の正しさ | 未学習時の test accuracy が NumPy forward-only 参照実装と**完全一致**（配線バグが無いことの直接証拠） |
+| 勾配の正しさ | 有限差分チェック、`conv_w`/`linear_w`/`linear_b` は相対誤差 ~1e-9〜1e-10。`conv_b` のみ 1e-4〜1.4e-2 と箇所依存でばらつく（ReLU のキンクが原因、配線バグではない — 詳細は findings.md） |
+
+`python3 scripts/validate.py` の全 20 ゲートが PASS。
 
 **0.5.4.4 版との違い**: 0.5.4.4 の手書き逆伝播版は NumPy 参照と loss が **bit 単位で完全一致**
 （相対誤差 0）していた。autograd 版は演算の内部順序が異なるため bit 一致はしないが、
@@ -67,7 +97,11 @@ autograd vs 手書き逆伝播の勾配差（1エポック目）: 最大 **1.3e-
 
 - `result` に代入する値は今も 256 要素上限（`TSF-020`）。大きい値は `tensor.save` で書き出す
 - サーフェス言語に `None`/null リテラルとキーワード引数が無く、省略可能引数を後ろだけ指定できない
+  （`conv2d` の bias は省略できず、明示的にゼロテンソルを渡す必要がある）
 - ファイルパスの resource root は実行する `.rsn` 自身のディレクトリ。`..` は拒否される
+  （生成する `.rsn` はリポジトリ直下にフラット配置するしかない — 詳細は design.md N5）
+- `while` ループは1回の進入につき最大 10,000 反復（`RT-LOOP-001`、上書き不可）
+- `conv2d`/`max_pool2d` は非ベクトル化（Python ネストループ）実装で、同規模の MLP より約15倍遅い
 
 ## モデル保存方針
 

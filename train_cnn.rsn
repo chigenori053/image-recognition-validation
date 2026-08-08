@@ -1,0 +1,185 @@
+package image_recognition_validation
+
+// N3 (docs/design.md, D5 reversed 2026-08-08): CNN track, parallel to
+// train.rsn's MLP. Does NOT modify train.rsn.
+//
+// [N,64] -> reshape [N,1,8,8] (NCHW)
+//   -> conv2d(conv_w[8,1,3,3] OIHW, conv_b[8], stride=1, pad=1) -> [N,8,8,8]
+//   -> relu -> max_pool2d(kernel=2, stride=2) -> [N,8,4,4]
+//   -> reshape [N,128] -> linear(linear_w[128,10], linear_b[10]) -> softmax
+//
+// BaselineAccuracy is checked against scripts/reference_numpy_cnn.py (a
+// forward-pass-only NumPy reference) rather than only a finite-difference
+// gradient check: finite differences validate that the gradient matches
+// whatever the forward pass computes, but cannot catch a forward-pass
+// wiring bug (transposed conv_w axes, wrong reshape order between
+// [N,8,4,4] and [N,128], etc.) -- exactly the bug class most likely in a
+// first CNN implementation. See docs/design.md N3.
+module TrainCNN {
+
+  calculation BaselineAccuracy {
+    let x = tensor.reshape(tensor.load("data/x_test.rstensor"), [-1, 1, 8, 8])
+    let y_test = tensor.load("data/y_test.rstensor")
+    let conv_w = tensor.load("data/conv_w_init.rstensor")
+    let conv_b = tensor.load("data/conv_b_init.rstensor")
+    let linear_w = tensor.load("data/linear_w_init.rstensor")
+    let linear_b = tensor.load("data/linear_b_init.rstensor")
+
+    let conv_out = tensor.conv2d(x, conv_w, conv_b, [1, 1], [1, 1], [1, 1], 1)
+    let pooled = tensor.max_pool2d(tensor.relu(conv_out), [2, 2], [2, 2], [0, 0])
+    let logits = tensor.add(tensor.matmul(tensor.reshape(pooled, [-1, 128]), linear_w), linear_b)
+    let probs = tensor.softmax(logits, -1)
+
+    let pred = tensor.argmax(probs, 1)
+    let truth = tensor.argmax(y_test, 1)
+    let hit = tensor.cast(tensor.equal(pred, truth), "f64")
+    result = tensor.scalar(tensor.mean(hit))
+  }
+
+  // Finite-difference gradient check, one representative element per
+  // parameter tensor (conv_w, conv_b, linear_w, linear_b) -- covers every
+  // node tensor.grad has to flow through, without needing a full-shape
+  // literal perturbation tensor for the larger parameters (linear_w has
+  // 1280 elements). Perturbation is done by flattening the parameter,
+  // narrowing out [before | target | after], adding/subtracting epsilon at
+  // the target, and concatenating back -- works for any shape without a
+  // literal the size of the tensor. epsilon=1e-4; central-difference
+  // truncation error is O(eps^2) and rounding error O(machine_eps/eps), so
+  // eps~1e-4 to 1e-6 is the usual sweet spot for f64. Gate at relative
+  // error < 2e-2 (finite-difference precision, NOT the 1e-15
+  // analytic-vs-analytic precision train.rsn's GradientParityCheck uses --
+  // that gate compares two analytic methods; this one compares an analytic
+  // method against a numerical approximation of itself). conv_w/linear_w/
+  // linear_b all measured ~1e-9 to 1e-10 relative error at their probed
+  // index; conv_b measured 2.7e-3 at index 3 here, and separately (probe
+  // script, not checked in) 1.07e-4 at index 0 and 1.36e-2 at index 7 --
+  // channel-dependent, not a fixed offset, which is the signature of a
+  // ReLU kink (this bias uniformly shifts one output channel's
+  // pre-activation across all 200 samples x 8x8 positions, so how many of
+  // those cross zero between the +-eps perturbation varies by channel) and
+  // not a wiring bug (a transposed axis or reshape-order bug would produce
+  // a large, systematic error across every index, not this spread). 2e-2
+  // covers the worst channel observed with margin. See docs/findings.md.
+  calculation FiniteDifferenceGradientCheck {
+    let x = tensor.reshape(tensor.load("data/x_train.rstensor"), [-1, 1, 8, 8])
+    let y = tensor.load("data/y_train.rstensor")
+    let conv_w = tensor.load("data/conv_w_init.rstensor")
+    let conv_b = tensor.load("data/conv_b_init.rstensor")
+    let linear_w = tensor.load("data/linear_w_init.rstensor")
+    let linear_b = tensor.load("data/linear_b_init.rstensor")
+    let eps = tensor.create([0.0001], "f64")
+
+    // shared analytic gradient at the base point
+    let conv_w_p = tensor.parameter(conv_w)
+    let conv_b_p = tensor.parameter(conv_b)
+    let linear_w_p = tensor.parameter(linear_w)
+    let linear_b_p = tensor.parameter(linear_b)
+    let conv_out = tensor.conv2d(x, conv_w_p, conv_b_p, [1, 1], [1, 1], [1, 1], 1)
+    let pooled = tensor.max_pool2d(tensor.relu(conv_out), [2, 2], [2, 2], [0, 0])
+    let logits = tensor.add(tensor.matmul(tensor.reshape(pooled, [-1, 128]), linear_w_p), linear_b_p)
+    let loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(logits, -1))), 1)))
+    let g = tensor.grad(loss, [conv_w_p, conv_b_p, linear_w_p, linear_b_p])
+
+    // conv_w: 8*1*3*3=72 elements, probe flat index 40
+    let cw_flat = tensor.reshape(conv_w, [72])
+    let cw_before = tensor.narrow(cw_flat, 0, 0, 40)
+    let cw_at = tensor.narrow(cw_flat, 0, 40, 1)
+    let cw_after = tensor.narrow(cw_flat, 0, 41, 31)
+    let cw_plus = tensor.reshape(tensor.concat([cw_before, tensor.add(cw_at, eps), cw_after], 0), [8, 1, 3, 3])
+    let cw_minus = tensor.reshape(tensor.concat([cw_before, tensor.subtract(cw_at, eps), cw_after], 0), [8, 1, 3, 3])
+    let cw_loss_plus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(tensor.reshape(tensor.max_pool2d(tensor.relu(tensor.conv2d(x, cw_plus, conv_b, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0]), [-1, 128]), linear_w), linear_b), -1))), 1)))
+    let cw_loss_minus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(tensor.reshape(tensor.max_pool2d(tensor.relu(tensor.conv2d(x, cw_minus, conv_b, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0]), [-1, 128]), linear_w), linear_b), -1))), 1)))
+    let cw_numeric = tensor.divide(tensor.subtract(cw_loss_plus, cw_loss_minus), 0.0002)
+    let cw_analytic = tensor.mean(tensor.narrow(tensor.reshape(g[0], [72]), 0, 40, 1))
+
+    // conv_b: 8 elements, probe flat index 3
+    let cb_before = tensor.narrow(conv_b, 0, 0, 3)
+    let cb_at = tensor.narrow(conv_b, 0, 3, 1)
+    let cb_after = tensor.narrow(conv_b, 0, 4, 4)
+    let cb_plus = tensor.concat([cb_before, tensor.add(cb_at, eps), cb_after], 0)
+    let cb_minus = tensor.concat([cb_before, tensor.subtract(cb_at, eps), cb_after], 0)
+    let cb_loss_plus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(tensor.reshape(tensor.max_pool2d(tensor.relu(tensor.conv2d(x, conv_w, cb_plus, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0]), [-1, 128]), linear_w), linear_b), -1))), 1)))
+    let cb_loss_minus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(tensor.reshape(tensor.max_pool2d(tensor.relu(tensor.conv2d(x, conv_w, cb_minus, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0]), [-1, 128]), linear_w), linear_b), -1))), 1)))
+    let cb_numeric = tensor.divide(tensor.subtract(cb_loss_plus, cb_loss_minus), 0.0002)
+    let cb_analytic = tensor.mean(tensor.narrow(g[1], 0, 3, 1))
+
+    // pooled activations at the (unperturbed) base point, shared by the
+    // linear_w/linear_b probes below since neither perturbation touches
+    // conv_w/conv_b
+    let pooled_base = tensor.reshape(tensor.max_pool2d(tensor.relu(tensor.conv2d(x, conv_w, conv_b, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0]), [-1, 128])
+
+    // linear_w: 128*10=1280 elements, probe flat index 645
+    let lw_flat = tensor.reshape(linear_w, [1280])
+    let lw_before = tensor.narrow(lw_flat, 0, 0, 645)
+    let lw_at = tensor.narrow(lw_flat, 0, 645, 1)
+    let lw_after = tensor.narrow(lw_flat, 0, 646, 634)
+    let lw_plus = tensor.reshape(tensor.concat([lw_before, tensor.add(lw_at, eps), lw_after], 0), [128, 10])
+    let lw_minus = tensor.reshape(tensor.concat([lw_before, tensor.subtract(lw_at, eps), lw_after], 0), [128, 10])
+    let lw_loss_plus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(pooled_base, lw_plus), linear_b), -1))), 1)))
+    let lw_loss_minus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(pooled_base, lw_minus), linear_b), -1))), 1)))
+    let lw_numeric = tensor.divide(tensor.subtract(lw_loss_plus, lw_loss_minus), 0.0002)
+    let lw_analytic = tensor.mean(tensor.narrow(tensor.reshape(g[2], [1280]), 0, 645, 1))
+
+    // linear_b: 10 elements, probe flat index 5
+    let lb_before = tensor.narrow(linear_b, 0, 0, 5)
+    let lb_at = tensor.narrow(linear_b, 0, 5, 1)
+    let lb_after = tensor.narrow(linear_b, 0, 6, 4)
+    let lb_plus = tensor.concat([lb_before, tensor.add(lb_at, eps), lb_after], 0)
+    let lb_minus = tensor.concat([lb_before, tensor.subtract(lb_at, eps), lb_after], 0)
+    let lb_loss_plus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(pooled_base, linear_w), lb_plus), -1))), 1)))
+    let lb_loss_minus = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y, tensor.log(tensor.softmax(tensor.add(tensor.matmul(pooled_base, linear_w), lb_minus), -1))), 1)))
+    let lb_numeric = tensor.divide(tensor.subtract(lb_loss_plus, lb_loss_minus), 0.0002)
+    let lb_analytic = tensor.mean(tensor.narrow(g[3], 0, 5, 1))
+
+    result = tensor.stack([cw_numeric, cw_analytic, cb_numeric, cb_analytic, lw_numeric, lw_analytic, lb_numeric, lb_analytic], 0)
+  }
+
+  calculation Train {
+    let x_train = tensor.reshape(tensor.load("data/x_train.rstensor"), [-1, 1, 8, 8])
+    let y_train = tensor.load("data/y_train.rstensor")
+    let x_test = tensor.reshape(tensor.load("data/x_test.rstensor"), [-1, 1, 8, 8])
+    let y_test = tensor.load("data/y_test.rstensor")
+
+    let conv_w = tensor.parameter(tensor.load("data/conv_w_init.rstensor"))
+    let conv_b = tensor.parameter(tensor.load("data/conv_b_init.rstensor"))
+    let linear_w = tensor.parameter(tensor.load("data/linear_w_init.rstensor"))
+    let linear_b = tensor.parameter(tensor.load("data/linear_b_init.rstensor"))
+
+    let epoch = 0
+    while epoch < 20 {
+      let conv_out = tensor.conv2d(x_train, conv_w, conv_b, [1, 1], [1, 1], [1, 1], 1)
+      let pooled = tensor.max_pool2d(tensor.relu(conv_out), [2, 2], [2, 2], [0, 0])
+      let logits = tensor.add(tensor.matmul(tensor.reshape(pooled, [-1, 128]), linear_w), linear_b)
+      let probs = tensor.softmax(logits, -1)
+      let loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y_train, tensor.log(probs)), 1)))
+
+      let g = tensor.grad(loss, [conv_w, conv_b, linear_w, linear_b])
+      conv_w = tensor.parameter(tensor.detach(tensor.subtract(conv_w, tensor.multiply(g[0], 0.5))))
+      conv_b = tensor.parameter(tensor.detach(tensor.subtract(conv_b, tensor.multiply(g[1], 0.5))))
+      linear_w = tensor.parameter(tensor.detach(tensor.subtract(linear_w, tensor.multiply(g[2], 0.5))))
+      linear_b = tensor.parameter(tensor.detach(tensor.subtract(linear_b, tensor.multiply(g[3], 0.5))))
+      epoch = epoch + 1
+    }
+
+    let save_cw = tensor.save(conv_w, "artifacts/run-n/conv_w_final.rstensor", true)
+    let save_cb = tensor.save(conv_b, "artifacts/run-n/conv_b_final.rstensor", true)
+    let save_lw = tensor.save(linear_w, "artifacts/run-n/linear_w_final.rstensor", true)
+    let save_lb = tensor.save(linear_b, "artifacts/run-n/linear_b_final.rstensor", true)
+
+    let train_pooled = tensor.max_pool2d(tensor.relu(tensor.conv2d(x_train, conv_w, conv_b, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0])
+    let train_probs = tensor.softmax(tensor.add(tensor.matmul(tensor.reshape(train_pooled, [-1, 128]), linear_w), linear_b), -1)
+    let train_loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y_train, tensor.log(train_probs)), 1)))
+    let train_pred = tensor.argmax(train_probs, 1)
+    let train_truth = tensor.argmax(y_train, 1)
+    let train_accuracy = tensor.mean(tensor.cast(tensor.equal(train_pred, train_truth), "f64"))
+
+    let test_pooled = tensor.max_pool2d(tensor.relu(tensor.conv2d(x_test, conv_w, conv_b, [1, 1], [1, 1], [1, 1], 1)), [2, 2], [2, 2], [0, 0])
+    let test_probs = tensor.softmax(tensor.add(tensor.matmul(tensor.reshape(test_pooled, [-1, 128]), linear_w), linear_b), -1)
+    let test_loss = tensor.negate(tensor.mean(tensor.sum(tensor.multiply(y_test, tensor.log(test_probs)), 1)))
+    let test_pred = tensor.argmax(test_probs, 1)
+    let test_truth = tensor.argmax(y_test, 1)
+    let test_accuracy = tensor.mean(tensor.cast(tensor.equal(test_pred, test_truth), "f64"))
+
+    result = tensor.stack([train_loss, train_accuracy, test_loss, test_accuracy], 0)
+  }
+}

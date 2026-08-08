@@ -83,6 +83,16 @@ v0.1 で記録した制約（`findings.md` の F1–F5）は**削除せず**、
 `max_autograd_nodes = 100_000`（`AD-005`）、`max_saved_tensor_bytes = 512MB`、
 `max_artifact_bytes = 256MB`、`max_live_tensors = 1000`（GC が効くようになったため実質的な天井ではなくなった）。
 
+### C6. `while` ループは1回の進入につき最大 10,000 反復（`RT-LOOP-001`、2026-08-08 判明）
+
+`frontend/integrated_computation_runtime.py` の `execute_program(..., max_loop_iterations: int = 10_000, ...)`。
+`reason run` の CLI 引数（`scripts/reason_cli.py`）にこれを上書きするフラグは無く、常にこのデフォルト値が使われる
+（インストール済み 0.5.4.5 のソースで実測確認）。ネストしたループは進入ごとにリセットされるため
+**累積ではない**（内側バッチループはエポックごとに新規カウント）。実質的な制約:
+エポック数 ≤ 10,000、`ceil(サンプル数/バッチサイズ) ≤ 10,000`。
+本プロジェクトの規模（文献比較用のスイープ含む）ではまず踏まない値だが、`scripts/cli.py` の
+`sweep` はこの上限を超える設定をグリッド生成時に**実行前に reject**する（N5 参照）。
+
 ---
 
 ## 3. 設計決定
@@ -97,7 +107,7 @@ v0.1 で記録した制約（`findings.md` の F1–F5）は**削除せず**、
 | **D6** | v0.1 §11-3 の「検証権威パターン」を**撤回**。学習済み重みの正本を ReasonScript 側が `.rstensor` で持つ | C1 の回避策として採用した決定だったが、`tensor.save` が正規経路として実装された |
 | **D7** | ミニバッチ SGD を導入（`random_permutation` → `narrow` → `gather`） | F4 解消。全バッチ SGD 縛りが外れた |
 
-### D5 の補足：スコープ外にするもの
+### D5 の補足：スコープ外にするもの（2026-08-08 撤回、下記参照）
 
 - **CNN（`conv2d` / pooling を使うモデル）**。ただし v0.1 §5.3 の
   「畳み込みは言語だけでは書けない。成功しても『言語が畳み込みを表現できた』とは記録しない」という
@@ -105,6 +115,14 @@ v0.1 で記録した制約（`findings.md` の F1–F5）は**削除せず**、
   torch がローカルに無く、NumPy 参照の conv forward/backward を手書きする必要があるため、
   トラック1 の完了後に別版として判断する。
 - モード B（Python がエポックを回す）。v0.1 の時点でもスコープ外。
+
+#### D5 撤回（2026-08-08）
+
+ユーザーの目的が「既存の画像認識モデルとの学習量比較」と「ReasonScript の不足能力・バグの洗い出し」の
+2点であると明確化されたことを受け、D5 を撤回し CNN を **N3** としてスコープに戻した。
+「torch がローカルに無い」という当時の理由は、学習ループ自体は `tensor.grad` の autograd に任せ、
+NumPy 参照は forward-pass のみ（backward は書かない）に絞ることで解消した（§N3 参照）。
+モード B は撤回対象外（引き続きスコープ外）。
 
 ---
 
@@ -208,6 +226,25 @@ image-recognition-validation/
     └── findings.md                 # F1–F5 を残したまま追記
 ```
 
+上記は N0 着手前に書いた当初の v0.2 計画。N3/N5（2026-08-08）で以下を追加した:
+
+```
+├── train_cnn.rsn                   # N3: CNN トラック（train.rsn とは独立）
+├── data/
+│   ├── init_weights_cnn.json / *.sha256   # N3: CNN 初期重み正本
+│   └── sweep/<hash>/               # N5: スイープ用スケール別データ（.gitignore 対象）
+├── scripts/
+│   ├── reference_numpy_cnn.py      # N3: forward-only NumPy CNN 参照
+│   ├── rsn_templates.py            # N5: mlp_template/cnn_template（コード生成）
+│   ├── rsn_templates_selfcheck.py  # N5: テンプレートが手書き参照と一致することの検証
+│   ├── cli.py                      # N5: dataset/export/generate/run/sweep/report
+│   └── literature_reference.py     # N5: 文献値（sklearn digits / MNIST / LeNet-5）
+├── _sweep_generated.rsn            # N5: sweep/generate の一時生成物（リポジトリ直下固定、.gitignore 対象）
+└── artifacts/
+    ├── run-n-cnn/                  # N3: train_cnn.rsn の runtime_result.json
+    └── experiments/                # N5: sweep の JSONL ログ + 実行ごとのチェックポイント
+```
+
 ```bash
 python3 scripts/build_dataset.py       # 1. データセット生成（決定的）
 python3 scripts/export_tensors.py      # 2. .rstensor へエクスポート
@@ -226,8 +263,8 @@ python3 scripts/validate.py            # 5. 全ゲート判定
 | **N1** autograd 移行 ✅ | MLP を autograd + `while` + `tensor.load` で書き直す | `reason run` が `ok:true` かつ診断ゼロ。**NumPy 参照との train/test loss 相対誤差 < 1e-9**（bit 一致ではない — C4）。test accuracy が凍結ベースラインと一致 |
 | **N2** ミニバッチ + 保存 ✅ | `random_permutation` によるミニバッチ SGD、`tensor.save` チェックポイント | 同一 seed で 2 回実行し `runtime_result` の `calculations` が bit 一致。保存した `.rstensor` を読み直した推論が学習時の accuracy を再現 |
 | **N4** ドキュメント ✅ | `findings.md` 追記、`README.md` 刷新 | F1–F5 の各項に解消状況が追記されている（削除しない）。C1–C5 が新規制約として記録されている。README の「相対誤差 0（bit 一致）」表記が C4 に沿って修正されている |
-
-N3（CNN）は D5 によりスコープ外。
+| **N3** CNN ✅（2026-08-08、D5 撤回） | `train_cnn.rsn` — conv2d/max_pool2d を使う 2 層目のモデルトラック | `reason run` が `ok:true` かつ診断ゼロ。`FiniteDifferenceGradientCheck` が許容誤差内。`BaselineAccuracy` が NumPy forward-only 参照と相対誤差 <1e-9 で一致 |
+| **N5** 実験CLI・スケールスイープ ✅（2026-08-08、新規スコープ） | `scripts/cli.py`（`dataset`/`export`/`generate`/`run`/`sweep`/`report`）でデータ規模・エポック数・アーキテクチャ（MLP/CNN）を振って結果を記録・比較する | 小規模スイープ（mlp/cnn × 2規模 × 5epoch）が `--dry-run`→実行→`report` まで通る。`--resume` が既存レコードを重複実行しない。`RT-LOOP-001` 抵触設定がグリッド生成時に reject される |
 
 ### N2 実施結果（2026-08-08）
 
@@ -250,6 +287,73 @@ N3（CNN）は D5 によりスコープ外。
 - **実測**: test accuracy 1.0、10 エポックで 2.8秒（単体ベンチマーク）。`Train`（35 エポック全バッチ）より
   総サンプル処理数が少なく高速
 
+### N3 実施結果（2026-08-08）
+
+`train_cnn.rsn`（リポジトリ直下、`train.rsn` とは独立）を新規作成。構成:
+`[N,64]` → reshape `[N,1,8,8]`（NCHW）→ `conv2d`(8ch, 3×3, pad=1) → relu →
+`max_pool2d`(2×2) → `[N,8,4,4]` → reshape `[N,128]` → linear → softmax。
+
+- **`BaselineAccuracy` の検証方法**: finite-difference だけでは「今計算している forward pass に対する
+  勾配の整合性」しか検証できず、`conv_w` の軸順や reshape 順序の配線バグは検出できない。
+  そのため `scripts/reference_numpy_cnn.py`（forward-only、約60行、conv2d は手書きループ実装）を追加し、
+  同一の初期重みで forward pass のみ比較した。**未学習の test accuracy が完全一致**
+  （`0.13333333333333333` == `0.13333333333333333`）— 配線が正しいことの直接証拠。
+  学習ループの NumPy 再実装（backward）は行わなかった（`tensor.grad` の conv2d/pool2d 勾配は
+  ReasonScript 本体のテストスイートで既に検証済みのため）
+- **`FiniteDifferenceGradientCheck`**: `conv_w`/`conv_b`/`linear_w`/`linear_b` それぞれ1要素を、
+  平坦化 → `narrow` で `[before | target | after]` に分割 → 対象要素だけ ±ε → `concat` で復元、
+  という手法で摂動した（大きいパラメータ（`linear_w` 1280要素）でも全要素分のリテラルを書かずに済む）。
+  `ε=1e-4` で `conv_w`/`linear_w`/`linear_b` は相対誤差 1e-9〜1e-10 と極めて高精度に一致したが、
+  **`conv_b` だけ相対誤差 2.7e-3 と有意に大きい**ことが判明。`conv_b` の別インデックスでも確認したところ
+  1.07e-4〜1.36e-2 と**箇所依存で大きくばらつく**ことを確認 — これは配線バグではなく
+  **ReLU のキンク**（`conv_b` は 1 出力チャネルの pre-activation を全サンプル・全空間位置に一様加算するため、
+  ±ε の摂動で符号が反転する ReLU ユニットの数がチャネルによって変わる）に起因すると判断し、
+  ゲート閾値を余裕を持たせた `2e-2` に設定した（詳細は `docs/findings.md` および `train_cnn.rsn` のコメント）
+- **`Train`**: 20 エポック全バッチ SGD、test accuracy 1.0、`artifacts/run-n-cnn/` にチェックポイント保存
+
+`python3 scripts/validate.py` に N3 ゲート4項目を追加（計20ゲート、全 PASS）。
+
+### N5 実施結果（2026-08-08）
+
+`scripts/cli.py`（`dataset`/`export`/`generate`/`run`/`sweep`/`report`）、`scripts/rsn_templates.py`
+（`mlp_template`/`cnn_template`）、`scripts/literature_reference.py` を新規作成。
+
+- **生成 `.rsn` の配置制約（実装前に発覚・設計を変えた）**: resource root は「実行する `.rsn` 自身の
+  ディレクトリ」で `..` は `TIO-002` で拒否・エスケープ手段なし（`frontend/tensor/runtime.py` の
+  `_resolve_tensor_path` を読んで確認）。よって生成物を `artifacts/experiments/<hash>/gen.rsn` のように
+  入れ子配置すると `data/` に届かない。生成物は常にリポジトリ直下 `_sweep_generated.rsn`
+  （`.gitignore` 対象）に固定し、スイープは逐次実行にした
+- **テンプレートの整合性**: `mlp_template(epochs=35, batch_size=None, lr=0.5, n_train=200, ...)` を生成・実行し、
+  `train.rsn` の `Train` 結果と**相対誤差 0（bit 一致）**を確認（`scripts/rsn_templates_selfcheck.py`）。
+  `cnn_template` も同条件で `train_cnn.rsn` と bit 一致を確認
+- **コスト較正**: 実測1回（epochs=5, train_per_class=20）で CNN 3.836秒/epoch、MLP 0.258秒/epoch
+  — **CNN は同規模で MLP の約15倍遅い**。原因は `conv2d`/`max_pool2d` の実装が NumPy 等を使わない
+  素朴な Python ネストループ（6〜7段）であること（`frontend/tensor/runtime.py` で確認）。
+  これ自体が「言語の実力」の重要な発見であり、大規模スイープでは**言語仕様上の上限より先に
+  実行時間の壁に当たる**可能性が高いことを示す
+- **ガードレール**: `RT-LOOP-001`（C6）抵触設定はグリッド生成時に reject（実行して確かめるまでもなく
+  確定的に失敗するため）。`--max-runs`（既定200）・`--max-seconds`（既定3600、超過時は `--yes` 必須）・
+  `--dry-run`・`--resume`（`config_hash` で重複スキップ）を実装、いずれも動作確認済み
+- **データキャッシュ**: 初期重みはアーキテクチャにのみ依存するため一度だけ生成・エクスポート。
+  訓練/テストデータは `(train_per_class, test_per_class, seed)` でグループ化し、同一規模内の
+  エポック数/アーキテクチャの違いはエクスポート済みデータを使い回す（`data/sweep/<hash>/`、
+  `.gitignore` 対象）
+- **小規模スイープの実測結果**（mlp/cnn × train_per_class∈{10,20} × epochs=5、文献値は
+  `scripts/literature_reference.py` 参照。**解像度・データセットが異なるため文脈情報として扱う**）:
+
+  | arch | train/class | test accuracy | 所要時間 |
+  |---|---|---|---|
+  | mlp | 10 | 0.9000 | 0.8s |
+  | mlp | 20 | 0.9333 | 1.3s |
+  | cnn | 10 | 0.9667 | 9.8s |
+  | cnn | 20 | 1.0000 | 19.2s |
+
+  参考: sklearn `digits`（同じ8×8解像度、実データ1797サンプル）の `MLPClassifier(100)` は
+  train ~99.3% / test ~95.9%。本プロジェクトの自己生成データは手書きテンプレート10種類 + 決定的ノイズ
+  という生成方法のため、実データより分散が小さく、少ないサンプル数・エポック数でも高精度に達しやすい
+  ——「学習量が少なくて済む」ことの一因はデータの単純さであり、言語の学習効率の優位性を示すものではない
+  点に注意（`docs/findings.md` に記録）
+
 ### N1 のゲートについて（重要）
 
 v0.1 の最大の成果は「NumPy 参照と **bit 一致**」だった。C4 の通り autograd ではこれが成立しない。
@@ -270,7 +374,7 @@ N1 では次の 2 段構えにする:
 | autograd の誤差蓄積が 35 エポックで 1e-9 を超える | N1 が不合格に見える | §6 の 2 段ゲートで 1 ULP 由来と実装バグを切り分ける。超える場合は許容誤差をエポック数に応じて明示的に緩める（緩めた事実を findings に記録） |
 | `.rstensor` 化でデータの可読性が落ちる | デバッグしづらい | `dataset.json` を正本として残し、`.rstensor` は派生物（`.gitignore`）として毎回再生成する |
 | `train.rsn` を root に置くと `reason.toml` の entry と実行形式が乖離 | 混乱 | `reason.toml` の `entry` を同時に変更し、README の実行手順を単一の形に統一する |
-| C2（`None` リテラル無し）を将来 CNN で踏む | 実装が止まる | 本版では conv を使わないため影響なし。findings に先に記録しておく |
+| C2（`None` リテラル無し）を将来 CNN で踏む | 実装が止まる | 本版では conv を使わないため影響なし。findings に先に記録しておく（**2026-08-08 追記**: D5 撤回により CNN（N3）が実際にスコープに入った。予告通り `conv2d` の bias 引数を省略できず `tensor.zeros([out_channels], "f64")` を明示的に渡す必要があった — `train_cnn.rsn` で実際に踏んだ） |
 | 旧ソース削除で過去の検証が再現できなくなる | 検証プロジェクトとして致命的 | N0 完了時点でこのリポジトリは git 管理下に**なかった**ため、削除前に `artifacts/baseline-0.5.4.4/` への凍結を必須とした。2026-08-07 に GitHub（`chigenori053/image-recognition-validation`、Public）へ push 済みで、このリスクは以後 git 履歴でも二重に保全されている |
 
 ---
